@@ -10,11 +10,13 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.Holder;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
@@ -36,8 +38,9 @@ import java.util.UUID;
  *  - Lunge again: the ghost SNAPS to you.
  *  - Hit something with the spear (jab or charge) while a ghost is out: the ghost SNAPS to you, and ONLY the
  *    entity you hit takes snap damage, based on how fast the snap is (distance / snap time).
- *  - A snap = the ghost rushes to your position in ~0.3 s; you reappear when it arrives for everyone else;
- *    the ghost stays on your own screen for about 1 second in total, then disappears.
+ *  - Hold the charge attack for ~3 seconds and release: the ghost SNAPS to you (no damage).
+ *  - Other players see the ghost fly to you in ~0.3 s, then you reappear. On YOUR screen the ghost does not
+ *    move: it stands still until it disappears, about 1 second after the snap.
  *  - In ghost state you can't hurt anyone. Other players can only hit your ghost (which hurts you, no knockback
  *    on the ghost). Mobs can't target you or the ghost.
  */
@@ -45,25 +48,26 @@ public class GhostSpearMod implements ModInitializer {
     private static final String MARKER = "ghostspear:ghost";
     private static final String LUNGE_TAG = "ghostspear_lunged";
 
-    private static final int SNAP_TICKS = 3;              // ghost reaches you in 0.3 s
-    private static final int SNAP_TOTAL_TICKS = 20;       // ghost vanishes from your own screen after ~1 s
-    private static final double DAMAGE_PER_SPEED = 240.0;  // health per (block per tick) of snap speed = 5 hearts per block
+    private static final int LINGER_TICKS = 20;             // the ghost stays on your own screen for ~1 s
+    private static final int SNAP_TICKS = 0.5;                // snap speed: what others see AND what damage uses
+    private static final int ANIM_SETTLE = 0.5;               // lets their client finish smoothing before removal
+    private static final int CHARGE_AUTO_SNAP_TICKS = 50;   // hold the charge attack ~3 s, then release: auto snap
+    private static final double DAMAGE_PER_SPEED = 120;   // health per (block per tick) of snap speed
 
     private static final class Snap {
         final UUID ghostId;
-        final Vec3 start;
         int ticks = 0;
-        Snap(UUID ghostId, Vec3 start) {
+        Snap(UUID ghostId) {
             this.ghostId = ghostId;
-            this.start = start;
         }
     }
 
     private static final Map<UUID, UUID> GHOST_OF = new HashMap<>();  // owner -> ghost entity (ghost standing still)
     private static final Map<UUID, UUID> OWNER_OF = new HashMap<>();  // ghost entity -> owner (also while snapping)
-    private static final Map<UUID, Snap> SNAPS = new HashMap<>();     // owner -> ghost currently snapping
+    private static final Map<UUID, Snap> SNAPS = new HashMap<>();     // owner -> ghost snapping / lingering
     private static final Map<UUID, Vec3> PREV_POS = new HashMap<>();
     private static final Map<UUID, Long> SNAP_TICK = new HashMap<>();
+    private static final Map<UUID, Integer> CHARGE_HELD = new HashMap<>(); // ticks the charge has been held
     private static final Set<UUID> VANISHED = new HashSet<>();        // owners currently hidden from everyone else
     private static final Set<UUID> REFRESH = new HashSet<>();         // owners whose tracking needs re-evaluating
     private static boolean snapBusy = false;
@@ -139,8 +143,8 @@ public class GhostSpearMod implements ModInitializer {
                 return false; // the normal hit is replaced by the snap damage
             }
 
-            // In ghost state (including while the ghost is snapping) you can't hurt anyone.
-            if (VANISHED.contains(attacker.getUUID())) return false;
+            // In ghost state, and while the ghost is still lingering after a snap, you can't hurt anyone.
+            if (VANISHED.contains(attacker.getUUID()) || SNAPS.containsKey(attacker.getUUID())) return false;
             return true;
         });
 
@@ -148,12 +152,14 @@ public class GhostSpearMod implements ModInitializer {
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
             if (entity instanceof ServerPlayer p && p.level().getServer() != null) {
                 endGhostNow(p.level().getServer(), p.getUUID(), p);
+                CHARGE_HELD.remove(p.getUUID());
             }
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             ServerPlayer p = handler.getPlayer();
             endGhostNow(server, p.getUUID(), p);
             PREV_POS.remove(p.getUUID());
+            CHARGE_HELD.remove(p.getUUID());
         });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer p = handler.getPlayer();
@@ -177,6 +183,22 @@ public class GhostSpearMod implements ModInitializer {
                     }
                 }
             }
+
+            // Charge attack held ~3 seconds, then released: snap automatically (no damage).
+            for (ServerPlayer p : players) {
+                UUID id = p.getUUID();
+                boolean charging = GHOST_OF.containsKey(id) && p.isUsingItem() && isGhostSpear(p.getUseItem());
+                if (charging) {
+                    CHARGE_HELD.put(id, p.getTicksUsingItem());
+                } else {
+                    Integer held = CHARGE_HELD.remove(id);
+                    if (held != null && held >= CHARGE_AUTO_SNAP_TICKS && GHOST_OF.containsKey(id)
+                            && p.level() instanceof ServerLevel l) {
+                        snapGhost(server, p, l);
+                    }
+                }
+            }
+
             for (ServerPlayer p : players) {
                 PREV_POS.put(p.getUUID(), p.position());
             }
@@ -201,7 +223,7 @@ public class GhostSpearMod implements ModInitializer {
         if (!(p.level() instanceof ServerLevel level)) return;
         Long snapped = SNAP_TICK.get(p.getUUID());
         if (snapped != null && level.getGameTime() - snapped <= 2) return; // this attack already snapped the ghost
-        if (SNAPS.containsKey(p.getUUID())) return;                        // a snap is still in progress
+        if (SNAPS.containsKey(p.getUUID())) return;                        // the old ghost is still lingering
 
         if (GHOST_OF.containsKey(p.getUUID())) {
             snapGhost(server, p, level);
@@ -251,13 +273,11 @@ public class GhostSpearMod implements ModInitializer {
         return (float) (speed * DAMAGE_PER_SPEED);
     }
 
-    /** Starts the snap: the ghost rushes to you, you reappear when it arrives, it lingers ~1 s on your screen. */
+    /** Starts the snap. The animation and cleanup happen in tickSnaps. */
     private static void snapGhost(MinecraftServer server, ServerPlayer owner, ServerLevel level) {
         UUID ghostId = GHOST_OF.remove(owner.getUUID());
         if (ghostId == null) return;
-        Entity ghost = findEntity(server, ghostId);
-        Vec3 start = ghost != null ? ghost.position() : owner.position();
-        SNAPS.put(owner.getUUID(), new Snap(ghostId, start));
+        SNAPS.put(owner.getUUID(), new Snap(ghostId));
         SNAP_TICK.put(owner.getUUID(), level.getGameTime());
     }
 
@@ -271,34 +291,37 @@ public class GhostSpearMod implements ModInitializer {
             Entity ghost = findEntity(server, s.ghostId);
             s.ticks++;
 
-            if (owner == null || !owner.isAlive() || ghost == null) {
+            if (owner == null || !owner.isAlive() || ghost == null || s.ticks >= LINGER_TICKS) {
                 finishSnap(server, ownerId, owner, s);
                 it.remove();
                 continue;
             }
 
+            // Fly the ghost toward you on other players' screens only. The server's ghost never moves,
+            // so on your own screen it stays where it is.
             if (s.ticks <= SNAP_TICKS) {
-                Vec3 target = owner.position();
-                double t = (double) s.ticks / SNAP_TICKS;
-                ghost.setPos(
-                    s.start.x + (target.x - s.start.x) * t,
-                    s.start.y + (target.y - s.start.y) * t,
-                    s.start.z + (target.z - s.start.z) * t);
-            }
-            if (s.ticks == SNAP_TICKS) {
-                // The ghost has arrived: you reappear, and everyone else stops seeing the ghost.
-                if (VANISHED.remove(ownerId)) {
-                    owner.setSilent(false);
-                    REFRESH.add(ownerId);
-                }
-                ClientboundRemoveEntitiesPacket packet = new ClientboundRemoveEntitiesPacket(ghost.getId());
+                Vec3 pos = ghost.position().lerp(owner.position(), (double) s.ticks / SNAP_TICKS);
+                ClientboundEntityPositionSyncPacket move = new ClientboundEntityPositionSyncPacket(
+                    ghost.getId(),
+                    new PositionMoveRotation(pos, Vec3.ZERO, ghost.getYRot(), ghost.getXRot()),
+                    false);
                 for (ServerPlayer other : server.getPlayerList().getPlayers()) {
-                    if (other != owner) other.connection.send(packet);
+                    if (other != owner && other.level() == ghost.level()) other.connection.send(move);
                 }
             }
-            if (s.ticks >= SNAP_TOTAL_TICKS) {
-                finishSnap(server, ownerId, owner, s);
-                it.remove();
+
+            // It has arrived: you reappear.
+            if (s.ticks == SNAP_TICKS && VANISHED.remove(ownerId)) {
+                owner.setSilent(false);
+                REFRESH.add(ownerId);
+            }
+
+            // Remove the ghost for everyone but you.
+            if (s.ticks == SNAP_TICKS + ANIM_SETTLE) {
+                ClientboundRemoveEntitiesPacket remove = new ClientboundRemoveEntitiesPacket(ghost.getId());
+                for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                    if (other != owner) other.connection.send(remove);
+                }
             }
         }
     }
