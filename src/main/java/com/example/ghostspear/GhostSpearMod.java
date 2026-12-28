@@ -49,8 +49,8 @@ public class GhostSpearMod implements ModInitializer {
     private static final String LUNGE_TAG = "ghostspear_lunged";
 
     private static final int LINGER_TICKS = 20;             // the ghost stays on your own screen for ~1 s
-    private static final int SNAP_TICKS = 0.5;                // snap speed: what others see AND what damage uses
-    private static final int ANIM_SETTLE = 0.5;               // lets their client finish smoothing before removal
+    private static final int SNAP_TICKS = 1;                // snap speed: what others see AND what damage uses
+    private static final int ANIM_SETTLE = 3;               // lets their client finish smoothing before removal
     private static final int CHARGE_AUTO_SNAP_TICKS = 50;   // hold the charge attack ~3 s, then release: auto snap
     private static final double DAMAGE_PER_SPEED = 120;   // health per (block per tick) of snap speed
 
