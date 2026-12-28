@@ -51,7 +51,7 @@ public class GhostSpearMod implements ModInitializer {
     private static final int LINGER_TICKS = 20;             // the ghost stays on your own screen for ~1 s
     private static final int SNAP_TICKS = 1;                // snap speed: what others see AND what damage uses
     private static final int ANIM_SETTLE = 3;               // lets their client finish smoothing before removal
-    private static final int CHARGE_AUTO_SNAP_TICKS = 20;   // hold the charge attack ~1 s, then release: auto snap
+    private static final int CHARGE_AUTO_SNAP_TICKS = 5;   // hold the charge attack ~1 s, then release: auto snap
     private static final double DAMAGE_PER_SPEED = 120;   // health per (block per tick) of snap speed
 
     private static final class Snap {
