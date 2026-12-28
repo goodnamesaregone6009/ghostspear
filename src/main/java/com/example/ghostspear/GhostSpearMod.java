@@ -192,8 +192,7 @@ public class GhostSpearMod implements ModInitializer {
                 it.remove();
                 ServerPlayer p = server.getPlayerList().getPlayer(id);
                 if (p != null && p.isAlive() && p.level() instanceof ServerLevel l) {
-                    l.getChunkSource().removeEntity(p);
-                    l.getChunkSource().addEntity(p);
+                    l.getChunkSource().move(p);
                 }
             }
         });
