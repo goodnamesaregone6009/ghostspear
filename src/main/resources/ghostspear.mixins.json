@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "com.example.ghostspear.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": [ "ServerPlayerMixin", "LivingEntityMixin" ],
+  "mixins": [ "ServerPlayerMixin", "LivingEntityMixin", "LevelMixin" ],
   "injectors": { "defaultRequire": 1 }
 }
