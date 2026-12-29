@@ -16,6 +16,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -38,11 +39,12 @@ import java.util.UUID;
  *  - Lunge again: the ghost SNAPS to you.
  *  - Hit something with the spear (jab or charge) while a ghost is out: the ghost SNAPS to you, and ONLY the
  *    entity you hit takes snap damage, based on how fast the snap is (distance / snap time).
- *  - Hold the charge attack for ~3 seconds and release: the ghost SNAPS to you (no damage).
- *  - Other players see the ghost fly to you in ~0.3 s, then you reappear. On YOUR screen the ghost does not
+ *  - Hold the charge attack and release: the ghost SNAPS to you (no damage).
+ *  - Other players see the ghost fly to you, then you reappear. On YOUR screen the ghost does not
  *    move: it stands still until it disappears, about 1 second after the snap.
- *  - In ghost state you can't hurt anyone. Other players can only hit your ghost (which hurts you, no knockback
- *    on the ghost). Mobs can't target you or the ghost.
+ *  - In ghost state you can't hurt anyone. Other players can only hit your ghost: it reacts like a normal
+ *    player (red flash, crit particles, wind burst) but takes no knockback and no real damage; YOU take the damage.
+ *  - Mobs can't target you or the ghost. Wind charges work normally in ghost state.
  */
 public class GhostSpearMod implements ModInitializer {
     private static final String MARKER = "ghostspear:ghost";
@@ -51,8 +53,8 @@ public class GhostSpearMod implements ModInitializer {
     private static final int LINGER_TICKS = 20;             // the ghost stays on your own screen for ~1 s
     private static final int SNAP_TICKS = 1;                // snap speed: what others see AND what damage uses
     private static final int ANIM_SETTLE = 3;               // lets their client finish smoothing before removal
-    private static final int CHARGE_AUTO_SNAP_TICKS = 20;   // hold the charge attack ~1 s, then release: auto snap
-    private static final double DAMAGE_PER_SPEED = 60;   // health per (block per tick) of snap speed
+    private static final int CHARGE_AUTO_SNAP_TICKS = 5;    // hold the charge attack this long, then release: auto snap
+    private static final double DAMAGE_PER_SPEED = 120;     // health per (block per tick) of snap speed
 
     private static final class Snap {
         final UUID ghostId;
@@ -65,6 +67,7 @@ public class GhostSpearMod implements ModInitializer {
     private static final Map<UUID, UUID> GHOST_OF = new HashMap<>();  // owner -> ghost entity (ghost standing still)
     private static final Map<UUID, UUID> OWNER_OF = new HashMap<>();  // ghost entity -> owner (also while snapping)
     private static final Map<UUID, Snap> SNAPS = new HashMap<>();     // owner -> ghost snapping / lingering
+    private static final Map<UUID, Vec3> GHOST_POS = new HashMap<>(); // ghost entity -> the spot it is pinned to
     private static final Map<UUID, Vec3> PREV_POS = new HashMap<>();
     private static final Map<UUID, Long> SNAP_TICK = new HashMap<>();
     private static final Map<UUID, Integer> CHARGE_HELD = new HashMap<>(); // ticks the charge has been held
@@ -104,7 +107,9 @@ public class GhostSpearMod implements ModInitializer {
                 return false;
             }
 
-            // (a) Someone (anyone, including you) hit a ghost: no damage / knockback on the ghost, the owner takes it.
+            // (a) Someone (anyone, including you) hit a ghost: the OWNER takes the damage. The hit itself is
+            //     allowed to succeed (red flash, crit particles, wind burst); the ghost has a huge health pool,
+            //     is healed and pinned in place every tick, so it takes no real damage or knockback.
             UUID ownerId = OWNER_OF.get(entity.getUUID());
             if (ownerId != null) {
                 MinecraftServer server = entity.level().getServer();
@@ -119,7 +124,7 @@ public class GhostSpearMod implements ModInitializer {
                         }
                     }
                 }
-                return false;
+                return entity.getHealth() - amount > 0.5f; // never let the ghost die
             }
 
             // (b) Attacks made by a player in ghost state / holding the ghost spear.
@@ -184,7 +189,7 @@ public class GhostSpearMod implements ModInitializer {
                 }
             }
 
-            // Charge attack held ~3 seconds, then released: snap automatically (no damage).
+            // Charge attack held, then released: snap automatically (no damage).
             for (ServerPlayer p : players) {
                 UUID id = p.getUUID();
                 boolean charging = GHOST_OF.containsKey(id) && p.isUsingItem() && isGhostSpear(p.getUseItem());
@@ -203,6 +208,7 @@ public class GhostSpearMod implements ModInitializer {
                 PREV_POS.put(p.getUUID(), p.position());
             }
 
+            pinGhosts(server);
             tickSnaps(server);
 
             // Re-evaluate who can see players that just vanished / reappeared
@@ -245,6 +251,7 @@ public class GhostSpearMod implements ModInitializer {
             + ",profile:{name:\"" + name + "\",id:" + intArray(player.getUUID())
             + (props.isEmpty() ? "" : ",properties:[" + props + "]") + "}"
             + ",immovable:1b,hide_description:1b,Invulnerable:0b"
+            + ",attributes:[{id:\"minecraft:max_health\",base:1000000.0d}],Health:1000000.0f"
             + ",CustomName:{text:\"" + name + "\"},CustomNameVisible:1b}";
 
         run(server, "execute as " + owner + " at @s run summon minecraft:mannequin ~ ~ ~ " + nbt);
@@ -262,6 +269,28 @@ public class GhostSpearMod implements ModInitializer {
 
         GHOST_OF.put(player.getUUID(), ghostId);
         OWNER_OF.put(ghostId, player.getUUID());
+        GHOST_POS.put(ghostId, where);
+    }
+
+    /** Keeps every ghost perfectly still (no knockback) and at full health. */
+    private static void pinGhosts(MinecraftServer server) {
+        Iterator<Map.Entry<UUID, Vec3>> it = GHOST_POS.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, Vec3> entry = it.next();
+            Entity ghost = findEntity(server, entry.getKey());
+            if (ghost == null) {
+                it.remove();
+                continue;
+            }
+            Vec3 pos = entry.getValue();
+            ghost.setDeltaMovement(Vec3.ZERO);
+            if (ghost.position().distanceToSqr(pos) > 1.0E-6) {
+                ghost.setPos(pos.x, pos.y, pos.z);
+            }
+            if (ghost instanceof LivingEntity living && living.getHealth() < living.getMaxHealth()) {
+                living.setHealth(living.getMaxHealth());
+            }
+        }
     }
 
     /** Damage a snap would deal right now: proportional to how fast the ghost would fly to you. */
@@ -311,7 +340,7 @@ public class GhostSpearMod implements ModInitializer {
             }
 
             // It has arrived: you reappear.
-            if (s.ticks == SNAP_TICKS + ANIM_SETTLE && VANISHED.remove(ownerId)) {
+            if (s.ticks == SNAP_TICKS && VANISHED.remove(ownerId)) {
                 owner.setSilent(false);
                 REFRESH.add(ownerId);
             }
@@ -328,6 +357,7 @@ public class GhostSpearMod implements ModInitializer {
 
     private static void finishSnap(MinecraftServer server, UUID ownerId, ServerPlayer owner, Snap s) {
         OWNER_OF.remove(s.ghostId);
+        GHOST_POS.remove(s.ghostId);
         Entity ghost = findEntity(server, s.ghostId);
         if (ghost != null) ghost.discard();
         if (VANISHED.remove(ownerId) && owner != null) {
@@ -343,6 +373,7 @@ public class GhostSpearMod implements ModInitializer {
         if (s != null) ghostId = s.ghostId;
         if (ghostId == null) return;
         OWNER_OF.remove(ghostId);
+        GHOST_POS.remove(ghostId);
         Entity ghost = findEntity(server, ghostId);
         if (ghost != null) ghost.discard();
         if (VANISHED.remove(ownerId) && player != null) {
