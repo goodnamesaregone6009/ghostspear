@@ -250,6 +250,8 @@ public class GhostSpearMod implements ModInitializer {
             + ",Tags:[\"ghostspear_" + owner + "\"]"
             + ",profile:{name:\"" + name + "\",id:" + intArray(player.getUUID())
             + (props.isEmpty() ? "" : ",properties:[" + props + "]") + "}"
+            + String.format(Locale.ROOT, ",Rotation:[%.2ff,%.2ff]", player.getYRot(), player.getXRot())
+            + ",immovable:1b,hide_description:1b,Invulnerable:0b"
             + ",immovable:1b,hide_description:1b,Invulnerable:0b"
             + ",attributes:[{id:\"minecraft:max_health\",base:1000000.0d}],Health:1000000.0f"
             + ",CustomName:{text:\"" + name + "\"},CustomNameVisible:1b}";
