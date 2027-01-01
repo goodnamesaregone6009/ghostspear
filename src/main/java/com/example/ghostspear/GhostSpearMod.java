@@ -1,15 +1,25 @@
 package com.example.ghostspear;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.authlib.properties.Property;
 import com.mojang.brigadier.Command;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.Holder;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.server.MinecraftServer;
@@ -22,40 +32,237 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Ghost Spear: a diamond spear (with vanilla Lunge) plus a hidden marker enchantment.
- *  - Vanilla lunge (left-click jab) with no ghost out: a ghost copy stays where you were, and you VANISH
- *    (other players' clients are never told you exist; no sounds; you stay in the tab list).
- *  - Lunge again: the ghost SNAPS to you.
- *  - Hit something with the spear (jab or charge) while a ghost is out: the ghost SNAPS to you, and ONLY the
- *    entity you hit takes snap damage, based on how fast the snap is (distance / snap time).
+ *  - Vanilla lunge (left-click jab) with no ghost out: a ghost copy stays where you were, and you VANISH.
+ *  - Lunge again: the ghost SNAPS to you (if left_click_snaps is on).
+ *  - Hit something with the spear while a ghost is out: the ghost SNAPS to you, and ONLY the entity you hit
+ *    takes snap damage, based on how fast the snap is. A charge-attack hit always snaps; a left-click jab hit
+ *    snaps only if left_click_snaps is on.
  *  - Hold the charge attack and release: the ghost SNAPS to you (no damage).
- *  - Other players see the ghost fly to you, then you reappear. On YOUR screen the ghost does not
- *    move: it stands still until it disappears, about 1 second after the snap.
- *  - In ghost state you can't hurt anyone. Other players can only hit your ghost: it reacts like a normal
- *    player (red flash, crit particles, wind burst) but takes no knockback and no real damage; YOU take the damage.
- *  - Mobs can't target you or the ghost. Wind charges work normally in ghost state.
+ *  - Other players see the ghost fly to you, then you reappear. On YOUR screen the ghost stays still until it
+ *    disappears a moment after the snap.
+ *  - Other players can only hit your ghost: it reacts like a normal player but YOU take the damage.
+ *  - Everything numeric/boolean is configurable in game: /ghostspear settings
  */
 public class GhostSpearMod implements ModInitializer {
     private static final String MARKER = "ghostspear:ghost";
     private static final String LUNGE_TAG = "ghostspear_lunged";
 
-    private static final int LINGER_TICKS = 20;             // the ghost stays on your own screen for ~1 s
-    private static final int SNAP_TICKS = 1;                // snap speed: what others see AND what damage uses
-    private static final int ANIM_SETTLE = 3;               // lets their client finish smoothing before removal
-    private static final int CHARGE_AUTO_SNAP_TICKS = 20;    // hold the charge attack this long, then release: auto snap
-    private static final double DAMAGE_PER_SPEED = 120;     // health per (block per tick) of snap speed
+    // ------------------------------------------------------------------ settings (see /ghostspear settings)
+    private static int snapTicks = 1;
+    private static int animSettleTicks = 3;
+    private static int lingerTicks = 20;
+    private static int chargeAutoSnapTicks = 5;
+    private static double damagePerSpeed = 120.0;
+    private static double minSnapDamage = 0.0;
+    private static double maxSnapDamage = 0.0;
+    private static boolean snapDamageEnabled = true;
+    private static int ghostTimeLimitSeconds = 0;
+    private static int snapCooldownTicks = 0;
+    private static boolean silentInGhostState = true;
+    private static boolean mobsIgnoreGhost = true;
+    private static boolean canAttackInGhostState = false;
+    private static boolean canBreakBlocks = true;
+    private static boolean leftClickSnaps = true;
 
+    private static final class Setting {
+        final String name;
+        final String description;
+        final char kind; // 'i' int, 'd' double, 'b' boolean
+        final double min;
+        final double max;
+        final Supplier<Object> get;
+        final Consumer<Object> set;
+        Object def;
+
+        Setting(String name, String description, char kind, double min, double max,
+                Supplier<Object> get, Consumer<Object> set) {
+            this.name = name;
+            this.description = description;
+            this.kind = kind;
+            this.min = min;
+            this.max = max;
+            this.get = get;
+            this.set = set;
+            this.def = get.get();
+        }
+    }
+
+    private static final Map<String, Setting> SETTINGS = new LinkedHashMap<>();
+
+    private static void register(Setting s) {
+        SETTINGS.put(s.name, s);
+    }
+
+    private static void registerSettings() {
+        register(new Setting("snap_ticks", "how fast a snap is, in ticks (also drives damage)", 'i', 1, 20,
+            () -> snapTicks, v -> snapTicks = (Integer) v));
+        register(new Setting("anim_settle_ticks", "ticks others' clients get to finish the ghost's flight", 'i', 0, 20,
+            () -> animSettleTicks, v -> animSettleTicks = (Integer) v));
+        register(new Setting("linger_ticks", "ticks the ghost stays on your screen after a snap (20 = 1s)", 'i', 1, 400,
+            () -> lingerTicks, v -> lingerTicks = (Integer) v));
+        register(new Setting("charge_auto_snap_ticks", "hold charge this long then release to auto-snap (0 = off)", 'i', 0, 400,
+            () -> chargeAutoSnapTicks, v -> chargeAutoSnapTicks = (Integer) v));
+        register(new Setting("damage_per_speed", "snap damage per block/tick of snap speed", 'd', 0, 1_000_000,
+            () -> damagePerSpeed, v -> damagePerSpeed = (Double) v));
+        register(new Setting("min_snap_damage", "minimum snap damage", 'd', 0, 1_000_000,
+            () -> minSnapDamage, v -> minSnapDamage = (Double) v));
+        register(new Setting("max_snap_damage", "maximum snap damage (0 = no cap)", 'd', 0, 1_000_000,
+            () -> maxSnapDamage, v -> maxSnapDamage = (Double) v));
+        register(new Setting("snap_damage_enabled", "false = a snap hit does the normal hit's damage", 'b', 0, 0,
+            () -> snapDamageEnabled, v -> snapDamageEnabled = (Boolean) v));
+        register(new Setting("ghost_time_limit_seconds", "the ghost auto-snaps after this long (0 = never)", 'i', 0, 3600,
+            () -> ghostTimeLimitSeconds, v -> ghostTimeLimitSeconds = (Integer) v));
+        register(new Setting("snap_cooldown_ticks", "ticks to wait after a snap before making a new ghost", 'i', 0, 1200,
+            () -> snapCooldownTicks, v -> snapCooldownTicks = (Integer) v));
+        register(new Setting("silent_in_ghost_state", "mute your sounds while vanished", 'b', 0, 0,
+            () -> silentInGhostState, v -> silentInGhostState = (Boolean) v));
+        register(new Setting("mobs_ignore_ghost", "mobs can't target you or the ghost", 'b', 0, 0,
+            () -> mobsIgnoreGhost, v -> mobsIgnoreGhost = (Boolean) v));
+        register(new Setting("can_attack_in_ghost_state", "let you damage things while vanished", 'b', 0, 0,
+            () -> canAttackInGhostState, v -> canAttackInGhostState = (Boolean) v));
+        register(new Setting("can_break_blocks", "false = you can't break blocks while vanished (the block is put back)", 'b', 0, 0,
+            () -> canBreakBlocks, v -> canBreakBlocks = (Boolean) v));
+        register(new Setting("left_click_snaps", "true = left click (lunge again or a jab hit) snaps the ghost; false = only the charge attack does", 'b', 0, 0,
+            () -> leftClickSnaps, v -> leftClickSnaps = (Boolean) v));
+    }
+
+    private static Path configFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("ghostspear.json");
+    }
+
+    private static void loadSettings() {
+        Path file = configFile();
+        if (!Files.exists(file)) return;
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            for (Setting s : SETTINGS.values()) {
+                if (root.has(s.name)) {
+                    parseAndSet(s, root.get(s.name).getAsString());
+                }
+            }
+        } catch (Exception ignored) {
+            // a broken config file just means defaults are used
+        }
+    }
+
+    private static void saveSettings() {
+        try {
+            JsonObject root = new JsonObject();
+            for (Setting s : SETTINGS.values()) {
+                root.addProperty(s.name, fmt(s.get.get()));
+            }
+            Files.createDirectories(configFile().getParent());
+            Files.writeString(configFile(), root.toString());
+        } catch (Exception ignored) {
+            // not being able to save is not fatal
+        }
+    }
+
+    /** Returns null on success, or an error message. */
+    private static String parseAndSet(Setting s, String text) {
+        try {
+            switch (s.kind) {
+                case 'b' -> {
+                    if (!text.equalsIgnoreCase("true") && !text.equalsIgnoreCase("false")) {
+                        return "Use true or false.";
+                    }
+                    s.set.accept(Boolean.parseBoolean(text));
+                }
+                case 'i' -> {
+                    int v = Integer.parseInt(text);
+                    if (v < s.min || v > s.max) return "Must be between " + fmt(s.min) + " and " + fmt(s.max) + ".";
+                    s.set.accept(v);
+                }
+                default -> {
+                    double v = Double.parseDouble(text);
+                    if (v < s.min || v > s.max) return "Must be between " + fmt(s.min) + " and " + fmt(s.max) + ".";
+                    s.set.accept(v);
+                }
+            }
+            return null;
+        } catch (NumberFormatException e) {
+            return "That isn't a valid number.";
+        }
+    }
+
+    private static String fmt(Object v) {
+        if (v instanceof Double d) {
+            return d == Math.floor(d) && !Double.isInfinite(d) ? String.valueOf((long) (double) d) : String.valueOf(d);
+        }
+        return String.valueOf(v);
+    }
+
+    private static int listSettings(CommandSourceStack source) {
+        source.sendSystemMessage(Component.literal("Ghost Spear settings (change with /ghostspear settings <name> <value>):"));
+        for (Setting s : SETTINGS.values()) {
+            source.sendSystemMessage(Component.literal(s.name + " = " + fmt(s.get.get())
+                + "   (default " + fmt(s.def) + ") - " + s.description));
+        }
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int showSetting(CommandSourceStack source, String name) {
+        Setting s = SETTINGS.get(name);
+        if (s == null) {
+            source.sendFailure(Component.literal("Unknown setting: " + name));
+            return 0;
+        }
+        source.sendSystemMessage(Component.literal(s.name + " = " + fmt(s.get.get())
+            + "   (default " + fmt(s.def) + ") - " + s.description));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int setSetting(CommandSourceStack source, String name, String value) {
+        Setting s = SETTINGS.get(name);
+        if (s == null) {
+            source.sendFailure(Component.literal("Unknown setting: " + name));
+            return 0;
+        }
+        String error = parseAndSet(s, value);
+        if (error != null) {
+            source.sendFailure(Component.literal(name + ": " + error));
+            return 0;
+        }
+        saveSettings();
+        source.sendSystemMessage(Component.literal(name + " is now " + fmt(s.get.get())));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int resetSettings(CommandSourceStack source) {
+        for (Setting s : SETTINGS.values()) {
+            s.set.accept(s.def);
+        }
+        saveSettings();
+        source.sendSystemMessage(Component.literal("All Ghost Spear settings were reset to their defaults."));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static CompletableFuture<Suggestions> suggestValues(String name, SuggestionsBuilder builder) {
+        Setting s = SETTINGS.get(name);
+        if (s == null) return builder.buildFuture();
+        if (s.kind == 'b') return SharedSuggestionProvider.suggest(List.of("true", "false"), builder);
+        return SharedSuggestionProvider.suggest(List.of(fmt(s.get.get()), fmt(s.def)), builder);
+    }
+
+    // ------------------------------------------------------------------ state
     private static final class Snap {
         final UUID ghostId;
         int ticks = 0;
@@ -68,6 +275,7 @@ public class GhostSpearMod implements ModInitializer {
     private static final Map<UUID, UUID> OWNER_OF = new HashMap<>();  // ghost entity -> owner (also while snapping)
     private static final Map<UUID, Snap> SNAPS = new HashMap<>();     // owner -> ghost snapping / lingering
     private static final Map<UUID, Vec3> GHOST_POS = new HashMap<>(); // ghost entity -> the spot it is pinned to
+    private static final Map<UUID, Integer> GHOST_AGE = new HashMap<>(); // owner -> ticks the ghost has been out
     private static final Map<UUID, Vec3> PREV_POS = new HashMap<>();
     private static final Map<UUID, Long> SNAP_TICK = new HashMap<>();
     private static final Map<UUID, Integer> CHARGE_HELD = new HashMap<>(); // ticks the charge has been held
@@ -83,22 +291,39 @@ public class GhostSpearMod implements ModInitializer {
 
     /** True for a player in ghost state and for their ghost: mobs must not be able to target either. */
     public static boolean isHiddenFromMobs(UUID id) {
+        if (!mobsIgnoreGhost) return false;
         return VANISHED.contains(id) || OWNER_OF.containsKey(id);
     }
 
     @Override
     public void onInitialize() {
-        // /ghostspear give : a diamond spear with Lunge III and the hidden marker enchantment
+        registerSettings();
+        loadSettings();
+
         CommandRegistrationCallback.EVENT.register((dispatcher, buildContext, selection) ->
             dispatcher.register(Commands.literal("ghostspear")
                 .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                // /ghostspear give : a diamond spear with Lunge III and the hidden marker enchantment
                 .then(Commands.literal("give").executes(ctx -> {
                     ServerPlayer p = ctx.getSource().getPlayerOrException();
                     run(ctx.getSource().getServer(), "give " + p.getStringUUID()
                         + " minecraft:diamond_spear[enchantments={\"minecraft:lunge\":3,\"" + MARKER + "\":1},"
                         + "tooltip_display={hidden_components:[\"minecraft:enchantments\"]}]");
                     return Command.SINGLE_SUCCESS;
-                }))));
+                }))
+                // /ghostspear settings [reset | <name> [<value>]]
+                .then(Commands.literal("settings")
+                    .executes(ctx -> listSettings(ctx.getSource()))
+                    .then(Commands.literal("reset").executes(ctx -> resetSettings(ctx.getSource())))
+                    .then(Commands.argument("name", StringArgumentType.word())
+                        .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(SETTINGS.keySet(), builder))
+                        .executes(ctx -> showSetting(ctx.getSource(), StringArgumentType.getString(ctx, "name")))
+                        .then(Commands.argument("value", StringArgumentType.word())
+                            .suggests((ctx, builder) ->
+                                suggestValues(StringArgumentType.getString(ctx, "name"), builder))
+                            .executes(ctx -> setSetting(ctx.getSource(),
+                                StringArgumentType.getString(ctx, "name"),
+                                StringArgumentType.getString(ctx, "value"))))))));
 
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
             // (0) While you're in ghost state, other players can only hit your ghost, never you.
@@ -132,10 +357,12 @@ public class GhostSpearMod implements ModInitializer {
             if (!(attacker.level() instanceof ServerLevel level)) return true;
             boolean spear = source.getDirectEntity() == attacker && isGhostSpear(attacker.getMainHandItem());
 
-            // Jab or charge hit with a ghost out: snap, and ONLY this entity takes snap damage.
-            if (spear && GHOST_OF.containsKey(attacker.getUUID())) {
+            // A hit with the spear while a ghost is out: snap, and ONLY this entity takes snap damage.
+            // A charge-attack hit (you're using the item) always snaps; a left-click jab only if left_click_snaps.
+            if (spear && GHOST_OF.containsKey(attacker.getUUID()) && (leftClickSnaps || attacker.isUsingItem())) {
                 boolean creativeTarget = entity instanceof Player p && p.getAbilities().invulnerable;
-                float damage = creativeTarget ? 0.0f : snapDamage(level.getServer(), attacker);
+                float damage = creativeTarget ? 0.0f
+                    : (snapDamageEnabled ? snapDamage(level.getServer(), attacker) : amount);
                 snapGhost(level.getServer(), attacker, level);
                 if (damage > 0.0f) {
                     snapBusy = true;
@@ -149,9 +376,16 @@ public class GhostSpearMod implements ModInitializer {
             }
 
             // In ghost state, and while the ghost is still lingering after a snap, you can't hurt anyone.
-            if (VANISHED.contains(attacker.getUUID()) || SNAPS.containsKey(attacker.getUUID())) return false;
+            if (!canAttackInGhostState
+                    && (VANISHED.contains(attacker.getUUID()) || SNAPS.containsKey(attacker.getUUID()))) {
+                return false;
+            }
             return true;
         });
+
+        // Breaking blocks in ghost state: cancelled, and the server puts the block back (like WorldGuard).
+        PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, blockEntity) ->
+            canBreakBlocks || !VANISHED.contains(player.getUUID()));
 
         // Cleanup
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
@@ -197,9 +431,22 @@ public class GhostSpearMod implements ModInitializer {
                     CHARGE_HELD.put(id, p.getTicksUsingItem());
                 } else {
                     Integer held = CHARGE_HELD.remove(id);
-                    if (held != null && held >= CHARGE_AUTO_SNAP_TICKS && GHOST_OF.containsKey(id)
-                            && p.level() instanceof ServerLevel l) {
+                    if (held != null && chargeAutoSnapTicks > 0 && held >= chargeAutoSnapTicks
+                            && GHOST_OF.containsKey(id) && p.level() instanceof ServerLevel l) {
                         snapGhost(server, p, l);
+                    }
+                }
+            }
+
+            // A ghost that has been out too long snaps by itself.
+            if (ghostTimeLimitSeconds > 0) {
+                for (UUID ownerId : new ArrayList<>(GHOST_OF.keySet())) {
+                    int age = GHOST_AGE.merge(ownerId, 1, Integer::sum);
+                    if (age >= ghostTimeLimitSeconds * 20) {
+                        ServerPlayer p = server.getPlayerList().getPlayer(ownerId);
+                        if (p != null && p.level() instanceof ServerLevel l) {
+                            snapGhost(server, p, l);
+                        }
                     }
                 }
             }
@@ -232,8 +479,11 @@ public class GhostSpearMod implements ModInitializer {
         if (SNAPS.containsKey(p.getUUID())) return;                        // the old ghost is still lingering
 
         if (GHOST_OF.containsKey(p.getUUID())) {
-            snapGhost(server, p, level);
+            if (leftClickSnaps) {
+                snapGhost(server, p, level);
+            }
         } else {
+            if (snapCooldownTicks > 0 && snapped != null && level.getGameTime() - snapped < snapCooldownTicks) return;
             startGhost(server, p, PREV_POS.getOrDefault(p.getUUID(), p.position()));
         }
     }
@@ -252,7 +502,6 @@ public class GhostSpearMod implements ModInitializer {
             + (props.isEmpty() ? "" : ",properties:[" + props + "]") + "}"
             + String.format(Locale.ROOT, ",Rotation:[%.2ff,%.2ff]", player.getYRot(), player.getXRot())
             + ",immovable:1b,hide_description:1b,Invulnerable:0b"
-            + ",immovable:1b,hide_description:1b,Invulnerable:0b"
             + ",attributes:[{id:\"minecraft:max_health\",base:1000000.0d}],Health:1000000.0f"
             + ",CustomName:{text:\"" + name + "\"},CustomNameVisible:1b}";
 
@@ -264,14 +513,17 @@ public class GhostSpearMod implements ModInitializer {
             run(server, "item replace entity " + ghost + " " + slot + " from entity " + owner + " " + slot);
         }
 
-        // Vanish: never tracked by other players, and silent. (Still shown in the tab list.)
+        // Vanish: never tracked by other players. (Still shown in the tab list.)
         VANISHED.add(player.getUUID());
-        player.setSilent(true);
+        if (silentInGhostState) {
+            player.setSilent(true);
+        }
         REFRESH.add(player.getUUID());
 
         GHOST_OF.put(player.getUUID(), ghostId);
         OWNER_OF.put(ghostId, player.getUUID());
         GHOST_POS.put(ghostId, where);
+        GHOST_AGE.put(player.getUUID(), 0);
     }
 
     /** Keeps every ghost perfectly still (no knockback) and at full health. */
@@ -300,14 +552,18 @@ public class GhostSpearMod implements ModInitializer {
         UUID ghostId = GHOST_OF.get(owner.getUUID());
         Entity ghost = ghostId == null ? null : findEntity(server, ghostId);
         if (ghost == null) return 0.0f;
-        double speed = ghost.position().distanceTo(owner.position()) / SNAP_TICKS; // blocks per tick
-        return (float) (speed * DAMAGE_PER_SPEED);
+        double speed = ghost.position().distanceTo(owner.position()) / snapTicks; // blocks per tick
+        double damage = speed * damagePerSpeed;
+        if (maxSnapDamage > 0) damage = Math.min(damage, maxSnapDamage);
+        damage = Math.max(damage, minSnapDamage);
+        return (float) damage;
     }
 
     /** Starts the snap. The animation and cleanup happen in tickSnaps. */
     private static void snapGhost(MinecraftServer server, ServerPlayer owner, ServerLevel level) {
         UUID ghostId = GHOST_OF.remove(owner.getUUID());
         if (ghostId == null) return;
+        GHOST_AGE.remove(owner.getUUID());
         SNAPS.put(owner.getUUID(), new Snap(ghostId));
         SNAP_TICK.put(owner.getUUID(), level.getGameTime());
     }
@@ -322,7 +578,7 @@ public class GhostSpearMod implements ModInitializer {
             Entity ghost = findEntity(server, s.ghostId);
             s.ticks++;
 
-            if (owner == null || !owner.isAlive() || ghost == null || s.ticks >= LINGER_TICKS) {
+            if (owner == null || !owner.isAlive() || ghost == null || s.ticks >= lingerTicks) {
                 finishSnap(server, ownerId, owner, s);
                 it.remove();
                 continue;
@@ -330,8 +586,8 @@ public class GhostSpearMod implements ModInitializer {
 
             // Fly the ghost toward you on other players' screens only. The server's ghost never moves,
             // so on your own screen it stays where it is.
-            if (s.ticks <= SNAP_TICKS) {
-                Vec3 pos = ghost.position().lerp(owner.position(), (double) s.ticks / SNAP_TICKS);
+            if (s.ticks <= snapTicks) {
+                Vec3 pos = ghost.position().lerp(owner.position(), (double) s.ticks / snapTicks);
                 ClientboundEntityPositionSyncPacket move = new ClientboundEntityPositionSyncPacket(
                     ghost.getId(),
                     new PositionMoveRotation(pos, Vec3.ZERO, ghost.getYRot(), ghost.getXRot()),
@@ -342,13 +598,13 @@ public class GhostSpearMod implements ModInitializer {
             }
 
             // It has arrived: you reappear.
-            if (s.ticks == SNAP_TICKS && VANISHED.remove(ownerId)) {
+            if (s.ticks == snapTicks && VANISHED.remove(ownerId)) {
                 owner.setSilent(false);
                 REFRESH.add(ownerId);
             }
 
             // Remove the ghost for everyone but you.
-            if (s.ticks == SNAP_TICKS + ANIM_SETTLE) {
+            if (s.ticks == snapTicks + animSettleTicks) {
                 ClientboundRemoveEntitiesPacket remove = new ClientboundRemoveEntitiesPacket(ghost.getId());
                 for (ServerPlayer other : server.getPlayerList().getPlayers()) {
                     if (other != owner) other.connection.send(remove);
@@ -372,6 +628,7 @@ public class GhostSpearMod implements ModInitializer {
     private static void endGhostNow(MinecraftServer server, UUID ownerId, ServerPlayer player) {
         UUID ghostId = GHOST_OF.remove(ownerId);
         Snap s = SNAPS.remove(ownerId);
+        GHOST_AGE.remove(ownerId);
         if (s != null) ghostId = s.ghostId;
         if (ghostId == null) return;
         OWNER_OF.remove(ghostId);
